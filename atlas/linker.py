@@ -36,11 +36,13 @@ def norm(s: str) -> str:
 
 
 class Linker:
-    def __init__(self, aliases: dict[str, list[tuple[str, str]]], lang: str):
-        """aliases: concept_id -> [(alias, kind)]"""
+    def __init__(self, aliases: dict[str, list[tuple[str, str]]], lang: str, area_of: dict[str, str] | None = None):
+        """aliases: concept_id -> [(alias, kind)]; area_of: concept_id -> area id (for ambiguous short names)"""
         self.lang = lang
+        self.area_of = area_of or {}
         self.index: dict[str, set[str]] = defaultdict(set)
         self.case_sensitive: dict[str, str] = {}
+        self.orig: dict[str, set[str]] = defaultdict(set)
         self.maxlen = 1
         for cid, als in aliases.items():
             for a, _kind in als:
@@ -49,6 +51,7 @@ class Linker:
                     continue
                 n = norm(a)
                 self.index[n].add(cid)
+                self.orig[n].add(a)
                 if re.fullmatch(r"[A-Z0-9][A-Z0-9.+\-/]{1,9}", a):  # acronym
                     self.case_sensitive[n] = a
                 self.maxlen = max(self.maxlen, len(n.split()))
@@ -63,11 +66,22 @@ class Linker:
         ids = ids - {cid}
         if not ids:
             return None
-        single_common = " " not in n and (n in COMMON or len(n) <= 3 and n not in self.case_sensitive)
+        single = " " not in n
+        single_common = single and (n in COMMON or len(n) <= 3 and n not in self.case_sensitive)
+        if single and n not in self.case_sensitive:
+            capitalised = [o for o in self.orig[n] if o != o.lower()]
+            if capitalised:
+                # proper names ("Linux", "Llama") must match exactly as written; "llama" (verb) does not link
+                if surface not in capitalised:
+                    single_common = True
+            else:
+                single_common = True  # lower-case common noun: only link when it is a related concept
         if len(ids) == 1:
             t = next(iter(ids))
             if single_common and t not in neighbours:
                 return None
+            if single and t not in neighbours and self.area_of and self.area_of.get(t) != self.area_of.get(cid):
+                return None  # one-word names and acronyms are ambiguous across fields (PV, NSS, Black, Maxwell)
             return t
         near = ids & neighbours
         return next(iter(near)) if len(near) == 1 else None

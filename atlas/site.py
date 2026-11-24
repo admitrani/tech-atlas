@@ -144,7 +144,8 @@ class Build:
         # English names are commonly used in Spanish technical prose too
         for cid, als in aliases["en"].items():
             aliases["es"][cid] += [a for a in als if a[1] in ("title", "label")]
-        self.linkers = {lang: Linker(aliases[lang], lang) for lang in LANGS}
+        area_of = {cid: (self.disc.get(c["discipline_id"]) or {}).get("parent_id") for cid, c in self.concepts.items()}
+        self.linkers = {lang: Linker(aliases[lang], lang, area_of) for lang in LANGS}
         con.execute("CREATE TABLE IF NOT EXISTS figure_credits (file TEXT PRIMARY KEY, license TEXT, artist TEXT, page TEXT)")
         self.fig_credits = {r["file"]: dict(r) for r in con.execute("SELECT * FROM figure_credits")}
         self.facts_map = {r[0]: json.loads(r[1]) for r in con.execute(
