@@ -104,9 +104,10 @@ def postprocess(body_html: str, cite_map: dict[int, int]) -> tuple[str, list[tup
 
 
 class Build:
-    def __init__(self, full=False):
+    def __init__(self, full=False, preview=False):
         self.con = db.connect()
         self.full = full
+        self.preview = preview  # local design preview: also renders articles still in review (never for release)
         self.env = Environment(loader=FileSystemLoader(SITE / "templates"), autoescape=select_autoescape(["html"]),
                                trim_blocks=True, lstrip_blocks=True)
         self.env.globals.update(UI=UI, REL=REL_LABELS, KIND=KIND_LABELS, year=datetime.now().year)
@@ -119,10 +120,11 @@ class Build:
     def load(self):
         con = self.con
         self.disc = {r["id"]: dict(r) for r in con.execute("SELECT * FROM disciplines ORDER BY sort")}
+        ok = "('passed','review')" if self.preview else "('passed')"
         self.published = {r[0] for r in con.execute(
-            """SELECT a.concept_id FROM articles a JOIN articles b ON b.concept_id=a.concept_id AND b.lang='es'
+            f"""SELECT a.concept_id FROM articles a JOIN articles b ON b.concept_id=a.concept_id AND b.lang='es'
                JOIN concepts c ON c.id=a.concept_id
-               WHERE a.lang='en' AND a.status='passed' AND b.status='passed' AND c.status='accepted'""")}
+               WHERE a.lang='en' AND a.status IN {ok} AND b.status IN {ok} AND c.status='accepted'""")}
         self.concepts = {r["id"]: dict(r) for r in con.execute(
             "SELECT id,title_en,title_es,def_en,def_es,discipline_id,subdiscipline_id,kind,tier,qid FROM concepts "
             "WHERE status='accepted'")}
@@ -238,8 +240,9 @@ class Build:
         rows = []
         for cid in self.published:
             c = self.concepts[cid]
+            d = (c["def_es"] if lang == "es" else c["def_en"]) or ""
             rows.append([cid, self.title(cid, lang), didx.get(c["discipline_id"], -1), c["tier"] or 3,
-                         (c["def_es"] if lang == "es" else c["def_en"]) or ""])
+                         d if len(d) <= 120 else d[:117].rsplit(" ", 1)[0] + "…"])
         coll = (lambda s: re.sub(r"^[^\w]+", "", s).lower())
         rows.sort(key=lambda r: coll(r[1]))
         data = {"disciplines": [[d["id"], d[name], d["parent_id"]] for d in discs],
@@ -324,4 +327,4 @@ class Build:
 
 
 if __name__ == "__main__":
-    Build(full="--full" in sys.argv).run()
+    Build(full="--full" in sys.argv, preview="--preview" in sys.argv).run()
