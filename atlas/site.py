@@ -27,7 +27,8 @@ from markdown_it import MarkdownIt
 from mdit_py_plugins.dollarmath import dollarmath_plugin
 
 from . import config, db
-from .i18n import UI, REL_LABELS, KIND_LABELS
+from .i18n import UI, REL_LABELS, KIND_LABELS, FACT_LABELS
+from html import unescape as html_unescape
 from .linker import Linker
 
 SITE = config.ROOT / "site"
@@ -144,6 +145,10 @@ class Build:
         for cid, als in aliases["en"].items():
             aliases["es"][cid] += [a for a in als if a[1] in ("title", "label")]
         self.linkers = {lang: Linker(aliases[lang], lang) for lang in LANGS}
+        con.execute("CREATE TABLE IF NOT EXISTS figure_credits (file TEXT PRIMARY KEY, license TEXT, artist TEXT, page TEXT)")
+        self.fig_credits = {r["file"]: dict(r) for r in con.execute("SELECT * FROM figure_credits")}
+        self.facts_map = {r[0]: json.loads(r[1]) for r in con.execute(
+            "SELECT id, json_extract(notes,'$.facts') FROM concepts WHERE json_extract(notes,'$.facts') IS NOT NULL")}
         self.rel = defaultdict(list)
         for r in con.execute("SELECT src,dst,type,origin FROM relations"):
             if r["src"] in self.published and r["dst"] in self.published:
@@ -151,6 +156,38 @@ class Build:
                 self.rel[r["dst"]].append((f"rev:{r['type']}", r["src"]))
 
     # ------------------------------------------------------------- helpers
+    def credit_figures(self, html: str, lang: str) -> str:
+        """Append author and licence (from Commons) to every article figure."""
+        def add(m):
+            fig = m.group(0)
+            f = re.search(r'data-file="([^"]+)"', fig)
+            info = self.fig_credits.get(html_unescape(f.group(1))) if f else None
+            if not info:
+                return fig
+            credit = (f'<span class="credit">{html.escape(info["artist"] or "")}'
+                      f'{" · " if info["artist"] else ""}<a href="{info["page"]}" rel="noopener">{info["license"]}</a></span>')
+            return fig.replace("</figcaption>", credit + "</figcaption>")
+        return re.sub(r'<figure class="wfig".*?</figure>', add, html, flags=re.S)
+
+    def facts(self, cid, lang):
+        f = self.facts_map.get(cid)
+        if not f:
+            return []
+        out = []
+        for prop, vals in f.items():
+            label = FACT_LABELS.get(prop, {}).get(lang)
+            if not label:
+                continue
+            items = []
+            for v in vals[:4]:
+                txt = v.get(lang) or v.get("en") or v.get("v")
+                if v.get("c") and v["c"] in self.published:
+                    items.append((txt, self.href(lang, v["c"])))
+                else:
+                    items.append((txt, None))
+            out.append((label, items))
+        return out
+
     def title(self, cid, lang):
         c = self.concepts[cid]
         return (c["title_es"] or c["title_en"]) if lang == "es" else c["title_en"]
@@ -191,6 +228,8 @@ class Build:
         notes = json.loads(con.execute("SELECT notes FROM concepts WHERE id=?", (cid,)).fetchone()[0] or "{}")
         gen = notes.get("gen", {})
         cited_pairs = gen.get("cited", [])
+        compiled = a["status"] == "compiled"
+        prov = json.loads(a["audit"] or "{}") if compiled else {}
         src_rows = {r["id"]: dict(r) for r in con.execute("SELECT * FROM sources WHERE concept_id=?", (cid,))}
         # number references in order of first citation
         order = []
@@ -206,17 +245,28 @@ class Build:
                 cite_map[n] = len(refs) + 1
                 refs.append(src_rows[sid])
         consulted = [s for sid, s in src_rows.items() if s not in refs]
-        compiled = a["status"] == "compiled"
-        prov = json.loads(a["audit"] or "{}") if compiled else {}
         if compiled:
             # Wikipedia-based entry: the source article is the reference; everything else is "consulted".
             src_url = prov.get("src")
             refs = [s for s in src_rows.values() if s["url"] == src_url][:1]
             consulted = [s for s in src_rows.values() if s not in refs and s["role"] != "facts"]
         neighbours = {d for _, d in self.rel.get(cid, [])}
-        md_linked, used = self.linkers[lang].link_markdown(a["body_md"], cid, neighbours,
-                                                          lambda t: self.href(lang, t))
-        body_html, toc = postprocess(MD.render(md_linked), cite_map)
+        if prov.get("format") == "html":
+            raw = a["body_md"]
+            linked = set(re.findall(r'href="/%s/c/([^/"]+)/"' % lang, raw))
+            if "+mt" in (prov.get("kind") or ""):  # translated text lost its inline links: re-link by names
+                raw, extra = self.linkers[lang].link_html(raw, cid, neighbours, lambda t: self.href(lang, t), linked)
+                linked |= extra
+            # drop links to concepts that are not published
+            raw = re.sub(r'<a href="/%s/c/([^/"]+)/">(.*?)</a>' % lang,
+                         lambda m: m.group(0) if m.group(1) in self.published else m.group(2), raw)
+            raw = self.credit_figures(raw, lang)
+            used = {x for x in linked if x in self.published}
+            body_html, toc = postprocess(raw, {})
+        else:
+            md_linked, used = self.linkers[lang].link_markdown(a["body_md"], cid, neighbours,
+                                                              lambda t: self.href(lang, t))
+            body_html, toc = postprocess(MD.render(md_linked), cite_map)
         groups = defaultdict(list)
         for typ, other in self.rel.get(cid, []):
             groups[typ].append(other)
@@ -236,8 +286,10 @@ class Build:
             body=body_html, toc=[t for t in toc if t[0] == 2], refs=refs, consulted=consulted,
             uncertainties=[] if compiled else ((gen.get("uncertainties_es") if lang == "es" else gen.get("uncertainties")) or []),
             rel_groups=rel_groups, media=media, compiled=compiled, prov=prov,
-            src_title=(refs[0]["title"].split(" — ")[0] if compiled and refs else None),
-            src_url=(refs[0]["url"] if compiled and refs else None),
+            src_title=prov.get("src_title") or (refs[0]["title"].split(" — ")[0] if compiled and refs else None),
+            src_url=prov.get("src") or (refs[0]["url"] if compiled and refs else None),
+            hist_url=((prov.get("src") or "").split("#")[0] + "?action=history") if prov.get("src") else None,
+            facts=self.facts(cid, lang),
             crumbs=self.crumbs(cid, lang), title_of=lambda i: self.title(i, lang), href=lambda i: self.href(lang, i),
             other_lang="en" if lang == "es" else "es", words=a["words"], updated=datetime.fromtimestamp(
                 a["created_at"], timezone.utc).strftime("%Y-%m-%d"),
@@ -248,7 +300,7 @@ class Build:
     def index_data(self, lang):
         """Compact list for the continuous A–Z view and filters (no article text)."""
         name = "name_es" if lang == "es" else "name_en"
-        discs = [d for d in self.disc.values() if d["id"].startswith("d-")]
+        discs = [d for d in self.disc.values() if d["id"].startswith("d-") and d["parent_id"] != "x-retired"]
         didx = {d["id"]: i for i, d in enumerate(discs)}
         rows = []
         for cid in self.published:
@@ -259,7 +311,8 @@ class Build:
         coll = (lambda s: re.sub(r"^[^\w]+", "", s).lower())
         rows.sort(key=lambda r: coll(r[1]))
         data = {"disciplines": [[d["id"], d[name], d["parent_id"]] for d in discs],
-                "areas": [[a["id"], a[name]] for a in self.disc.values() if a["id"].startswith("a-")],
+                "areas": [[a["id"], a[name]] for a in self.disc.values() if a["id"].startswith("a-")
+                          and a["parent_id"] != "x-retired"],
                 "items": rows}
         self.write(OUT / "data" / f"index-{lang}.json", json.dumps(data, ensure_ascii=False, separators=(",", ":")))
 
@@ -269,7 +322,8 @@ class Build:
         for cid in self.published:
             counts[self.concepts[cid]["discipline_id"]] += 1
         areas = []
-        for a in [d for d in self.disc.values() if d["id"].startswith("a-")]:
+        for a in sorted([d for d in self.disc.values() if d["id"].startswith("a-") and d["parent_id"] != "x-retired"],
+                        key=lambda d: d["sort"]):
             ds = [(d, counts[d["id"]]) for d in self.disc.values() if d["parent_id"] == a["id"]]
             areas.append((a, sorted(ds, key=lambda x: x[0][name])))
         page = self.env.get_template("home.html").render(lang=lang, areas=areas, name=name, total=len(self.published),
@@ -322,7 +376,7 @@ class Build:
                 self.article(cid, lang)
             self.index_data(lang)
             self.home(lang)
-            for did in [d for d in self.disc if d.startswith("d-")]:
+            for did in [d for d, v in self.disc.items() if d.startswith("d-") and v["parent_id"] != "x-retired"]:
                 self.discipline(did, lang)
             for tpl, path in (("az.html", "a-z"), ("me.html", "me"), ("about.html", "about"),
                               ("search.html", "search")):

@@ -75,7 +75,7 @@ class Linker:
     WORD = re.compile(r"[\w][\w+#.\-/']*[\w+#]|[\w]", re.U)
 
     def link_text(self, text: str, cid: str, neighbours: set[str], used: set[str], budget: list[int],
-                  href) -> str:
+                  href, fmt=None) -> str:
         toks = [(m.start(), m.end(), m.group(0)) for m in self.WORD.finditer(text)]
         out, pos, i = [], 0, 0
         while i < len(toks) and budget[0] > 0:
@@ -90,7 +90,7 @@ class Linker:
             if hit:
                 s, e, t, L = hit
                 out.append(text[pos:s])
-                out.append(f"[{text[s:e]}]({href(t)})")
+                out.append(fmt(text[s:e], href(t)) if fmt else f"[{text[s:e]}]({href(t)})")
                 pos = e
                 used.add(t)
                 budget[0] -= 1
@@ -126,3 +126,26 @@ class Linker:
                     parts[k] = self.link_text(p, cid, neighbours, used, budget, href)
             out.append("".join(parts))
         return "\n".join(out), used
+
+
+    def link_html(self, html: str, cid: str, neighbours: set[str], href, already: set[str]) -> tuple[str, set[str]]:
+        """Add links inside text nodes of an HTML fragment (skips existing links, code, formulas, headings)."""
+        import lxml.html
+        root = lxml.html.fragment_fromstring(html, create_parent="div")
+        used = set(already)
+        n_words = len(" ".join(root.itertext()).split())
+        budget = [max(4, n_words // 45)]
+        A, B, C = "\ue000", "\ue001", "\ue002"
+        fmt = lambda txt, h: f"{A}{h}{B}{txt}{C}"
+        skip = {"a", "code", "pre", "h2", "h3", "h4", "figcaption", "th", "caption", "kbd", "samp", "var"}
+        for el in root.iter("p", "li", "dd", "td"):
+            if any(x.tag in skip for x in el.iterancestors()):
+                continue
+            if el.text and budget[0] > 0:
+                el.text = self.link_text(el.text, cid, neighbours, used, budget, href, fmt)
+            for ch in el:
+                if ch.tail and budget[0] > 0:
+                    ch.tail = self.link_text(ch.tail, cid, neighbours, used, budget, href, fmt)
+        out = "".join(lxml.html.tostring(c, encoding="unicode") for c in root)
+        out = re.sub(A + "([^" + B + "]*)" + B + "(.*?)" + C, lambda m: f'<a href="{m.group(1)}">{m.group(2)}</a>', out)
+        return out, used - set(already)
