@@ -111,6 +111,8 @@ class Build:
         self.env = Environment(loader=FileSystemLoader(SITE / "templates"), autoescape=select_autoescape(["html"]),
                                trim_blocks=True, lstrip_blocks=True)
         self.env.globals.update(UI=UI, REL=REL_LABELS, KIND=KIND_LABELS, year=datetime.now().year)
+        self.env.globals["asset_v"] = hashlib.sha1(b"".join(
+            (SITE / "static" / f).read_bytes() for f in ("atlas.css", "atlas.js"))).hexdigest()[:10]
         self.env.filters["isodate"] = lambda ts: datetime.fromtimestamp(ts or 0, timezone.utc).strftime("%Y-%m-%d")
         self.hashes_path = config.DATA / "site_hashes.json"
         self.hashes = {} if full or not self.hashes_path.exists() else json.loads(self.hashes_path.read_text())
@@ -224,7 +226,7 @@ class Build:
         page = self.env.get_template("article.html").render(
             lang=lang, cid=cid, c=c, title=self.title(cid, lang), summary=a["summary"],
             body=body_html, toc=[t for t in toc if t[0] == 2], refs=refs, consulted=consulted,
-            uncertainties=gen.get("uncertainties") or [], rel_groups=rel_groups, media=media,
+            uncertainties=(gen.get("uncertainties_es") if lang == "es" else gen.get("uncertainties")) or [], rel_groups=rel_groups, media=media,
             crumbs=self.crumbs(cid, lang), title_of=lambda i: self.title(i, lang), href=lambda i: self.href(lang, i),
             other_lang="en" if lang == "es" else "es", words=a["words"], updated=datetime.fromtimestamp(
                 a["created_at"], timezone.utc).strftime("%Y-%m-%d"),
