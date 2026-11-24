@@ -91,6 +91,7 @@ def postprocess(body_html: str, cite_map: dict[int, int]) -> tuple[str, list[tup
         toc.append((lvl, hid, re.sub(r"<[^>]+>", "", inner)))
         return f'<h{lvl} id="{hid}">{inner}</h{lvl}>'
 
+    body_html = re.sub(r"<h1>(.*?)</h1>", r"<h2>\1</h2>", body_html)  # the page title is the only h1
     body_html = re.sub(r"<h([23])>(.*?)</h\1>", head, body_html)
 
     def cite(m):
@@ -122,7 +123,7 @@ class Build:
     def load(self):
         con = self.con
         self.disc = {r["id"]: dict(r) for r in con.execute("SELECT * FROM disciplines ORDER BY sort")}
-        ok = "('passed','review')" if self.preview else "('passed')"
+        ok = "('passed','review','compiled')" if self.preview else "('passed','compiled')"
         self.published = {r[0] for r in con.execute(
             f"""SELECT a.concept_id FROM articles a JOIN articles b ON b.concept_id=a.concept_id AND b.lang='es'
                JOIN concepts c ON c.id=a.concept_id
@@ -205,6 +206,13 @@ class Build:
                 cite_map[n] = len(refs) + 1
                 refs.append(src_rows[sid])
         consulted = [s for sid, s in src_rows.items() if s not in refs]
+        compiled = a["status"] == "compiled"
+        prov = json.loads(a["audit"] or "{}") if compiled else {}
+        if compiled:
+            # Wikipedia-based entry: the source article is the reference; everything else is "consulted".
+            src_url = prov.get("src")
+            refs = [s for s in src_rows.values() if s["url"] == src_url][:1]
+            consulted = [s for s in src_rows.values() if s not in refs and s["role"] != "facts"]
         neighbours = {d for _, d in self.rel.get(cid, [])}
         md_linked, used = self.linkers[lang].link_markdown(a["body_md"], cid, neighbours,
                                                           lambda t: self.href(lang, t))
@@ -226,7 +234,10 @@ class Build:
         page = self.env.get_template("article.html").render(
             lang=lang, cid=cid, c=c, title=self.title(cid, lang), summary=a["summary"],
             body=body_html, toc=[t for t in toc if t[0] == 2], refs=refs, consulted=consulted,
-            uncertainties=(gen.get("uncertainties_es") if lang == "es" else gen.get("uncertainties")) or [], rel_groups=rel_groups, media=media,
+            uncertainties=[] if compiled else ((gen.get("uncertainties_es") if lang == "es" else gen.get("uncertainties")) or []),
+            rel_groups=rel_groups, media=media, compiled=compiled, prov=prov,
+            src_title=(refs[0]["title"].split(" — ")[0] if compiled and refs else None),
+            src_url=(refs[0]["url"] if compiled and refs else None),
             crumbs=self.crumbs(cid, lang), title_of=lambda i: self.title(i, lang), href=lambda i: self.href(lang, i),
             other_lang="en" if lang == "es" else "es", words=a["words"], updated=datetime.fromtimestamp(
                 a["created_at"], timezone.utc).strftime("%Y-%m-%d"),
