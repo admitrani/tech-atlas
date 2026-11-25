@@ -105,6 +105,26 @@ def postprocess(body_html: str, cite_map: dict[int, int]) -> tuple[str, list[tup
     return body_html, toc
 
 
+def fold_sections(body_html: str, lang: str) -> str:
+    """Keep the article introduction open; each top-level section becomes a collapsible block with its own title."""
+    parts = re.split(r'(?=<h2 id=")', body_html)
+    lead, sections = parts[0], parts[1:]
+    if not sections:
+        return body_html
+    out = [lead]
+    for sec in sections:
+        m = re.match(r'<h2 id="([^"]+)">(.*?)</h2>(.*)', sec, re.S)
+        if not m:
+            out.append(sec)
+            continue
+        hid, title, content = m.groups()
+        words = len(re.sub(r"<[^>]+>", " ", content).split())
+        mins = max(1, round(words / 220))
+        out.append(f'<details class="sec" id="{hid}"><summary><h2>{title}</h2>'
+                   f'<span class="rt">{mins} min</span></summary><div class="sec-body">{content}</div></details>')
+    return "".join(out)
+
+
 class Build:
     def __init__(self, full=False, preview=False):
         self.con = db.connect()
@@ -264,6 +284,7 @@ class Build:
             raw = self.credit_figures(raw, lang)
             used = {x for x in linked if x in self.published}
             body_html, toc = postprocess(raw, {})
+            body_html = fold_sections(body_html, lang)
         else:
             md_linked, used = self.linkers[lang].link_markdown(a["body_md"], cid, neighbours,
                                                               lambda t: self.href(lang, t))
