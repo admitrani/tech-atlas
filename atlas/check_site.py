@@ -9,7 +9,7 @@ from collections import Counter
 
 from . import config
 
-HREF = re.compile(r'(?:href|src)="(/[^"#?]*)')
+HREF = re.compile(r'(?:href|src)="(/(?!/)[^"#?]*)')
 
 
 def run():

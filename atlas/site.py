@@ -94,6 +94,7 @@ def postprocess(body_html: str, cite_map: dict[int, int]) -> tuple[str, list[tup
         return f'<h{lvl} id="{hid}">{inner}</h{lvl}>'
 
     body_html = re.sub(r"<h1>(.*?)</h1>", r"<h2>\1</h2>", body_html)  # the page title is the only h1
+    body_html = body_html.replace('src="//', 'src="https://')
     body_html = re.sub(r"<h([23])>(.*?)</h\1>", head, body_html)
 
     def cite(m):
@@ -171,7 +172,7 @@ class Build:
         self.fig_credits = {r["file"]: dict(r) for r in con.execute("SELECT * FROM figure_credits")}
         self.facts_map = {r[0]: json.loads(r[1]) for r in con.execute(
             "SELECT id, json_extract(notes,'$.facts') FROM concepts WHERE json_extract(notes,'$.facts') IS NOT NULL")}
-        self.simple = {r[0]: r[1] for r in con.execute(
+        self.simple_titles = {r[0]: r[1] for r in con.execute(
             "SELECT id, json_extract(notes,'$.simple') FROM concepts WHERE json_extract(notes,'$.simple') IS NOT NULL")}
         self.rel = defaultdict(list)
         for r in con.execute("SELECT src,dst,type,origin FROM relations"):
@@ -195,6 +196,10 @@ class Build:
 
     INFORMATIVE = {"P571", "P577", "P61", "P170", "P178", "P176", "P287", "P277", "P3966", "P275", "P348",
                    "P306", "P856", "P1813", "P495"}  # structural statements (subclass of, part of...) only if linked
+
+    def plate(self, cid):
+        r = self.con.execute("SELECT * FROM media WHERE concept_id=? ORDER BY role='logo', id LIMIT 1", (cid,)).fetchone()
+        return dict(r) if r else None
 
     def facts(self, cid, lang):
         f = self.facts_map.get(cid)
@@ -310,7 +315,8 @@ class Build:
             src_url=src, src_title=prov.get("src_title"), src_lang=prov.get("src_lang") or lang,
             hist_url=(src.split("#")[0] + "?action=history") if src else None,
             fallback_lang=bool(prov.get("fallback")),
-            simple_url=("https://simple.wikipedia.org/wiki/" + self.simple[cid].replace(" ", "_")) if cid in self.simple else None,
+            plate=self.plate(cid),
+            simple_url=("https://simple.wikipedia.org/wiki/" + self.simple_titles[cid].replace(" ", "_")) if cid in self.simple_titles else None,
             title_of=lambda i: self.title(i, lang), href=lambda i: self.href(lang, i), other_lang=other,
             has_math='class="math"' in body_html)
         self.write(OUT / lang / "c" / cid / "index.html", page, key=f"{lang}/{cid}")
@@ -430,9 +436,25 @@ class Build:
             self.simple("search.html", lang, "search")
             for kind in ("favorites", "saved", "history"):
                 self.simple("me.html", lang, kind, kind=kind)
+        self.prune()
         self.hashes_path.write_text(json.dumps(self.hashes))
         print(f"wrote {self.written} files")
         self.pagefind()
+
+    def prune(self):
+        """Remove pages of concepts or disciplines that are no longer published."""
+        live_d = {d for d, v in self.disc.items() if d.startswith("d-") and v["parent_id"] != "x-retired"}
+        n = 0
+        for lang in LANGS:
+            for sub, keep in (("c", self.published), ("d", live_d)):
+                base = OUT / lang / sub
+                if base.exists():
+                    for p in base.iterdir():
+                        if p.is_dir() and p.name not in keep:
+                            shutil.rmtree(p, ignore_errors=True)
+                            self.hashes.pop(f"{lang}/{p.name}", None)
+                            n += 1
+        print(f"pruned {n} stale pages")
 
     def pagefind(self):
         cmd = ["npx", "--no-install", "pagefind", "--site", str(OUT), "--glob", "*/c/**/*.html"]
