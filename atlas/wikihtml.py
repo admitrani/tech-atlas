@@ -46,7 +46,10 @@ def convert(html: str, lang: str, link_map: dict[str, str], self_id: str, max_wo
     body = doc.find(".//body") if doc.find(".//body") is not None else doc
     zim = 'id="mwoffliner' in html or "_assets_" in html or not body.xpath(".//*[@data-mw-section-id]")
     if zim and not body.xpath(".//section[@data-mw-section-id]"):
-        first = body.xpath(".//p[normalize-space()]")  # flat Kiwix page: keep the article container only
+        # flat Kiwix page: keep the article container only — the first paragraph that is not inside an infobox,
+        # sidebar or other table (those also contain <p>, and taking them as the article loses the text)
+        first = body.xpath(".//p[normalize-space()][not(ancestor::table)][not(ancestor::*[contains(@class,'sidebar') "
+                           "or contains(@class,'infobox') or contains(@class,'navbox') or contains(@role,'navigation')])]")
         if first:
             body = first[0].getparent()
     for h in body.xpath(".//div[contains(@class,'mw-heading')]"):
