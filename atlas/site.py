@@ -120,8 +120,8 @@ def fold_sections(body_html: str, lang: str) -> str:
         hid, title, content = m.groups()
         words = len(re.sub(r"<[^>]+>", " ", content).split())
         mins = max(1, round(words / 220))
-        out.append(f'<details class="sec" id="{hid}"><summary><h2>{title}</h2>'
-                   f'<span class="rt">{mins} min</span></summary><div class="sec-body">{content}</div></details>')
+        out.append(f'<details class="sec" id="{hid}"><summary><h2>{title}</h2></summary>'
+                   f'<div class="sec-body">{content}</div></details>')
     return "".join(out)
 
 
@@ -150,7 +150,7 @@ class Build:
                JOIN concepts c ON c.id=a.concept_id
                WHERE a.lang='en' AND a.status IN {ok} AND b.status IN {ok} AND c.status='accepted'""")}
         self.concepts = {r["id"]: dict(r) for r in con.execute(
-            "SELECT id,title_en,title_es,def_en,def_es,discipline_id,subdiscipline_id,kind,tier,qid FROM concepts "
+            "SELECT id,title_en,title_es,def_en,def_es,discipline_id,subdiscipline_id,kind,tier,qid,importance FROM concepts "
             "WHERE status='accepted'")}
         aliases = defaultdict(lambda: defaultdict(list))
         for r in con.execute("SELECT concept_id, lang, alias, kind FROM aliases"):
@@ -190,6 +190,9 @@ class Build:
             return fig.replace("</figcaption>", credit + "</figcaption>")
         return re.sub(r'<figure class="wfig".*?</figure>', add, html, flags=re.S)
 
+    INFORMATIVE = {"P571", "P577", "P61", "P170", "P178", "P176", "P287", "P277", "P3966", "P275", "P348",
+                   "P306", "P856", "P1813", "P495"}  # structural statements (subclass of, part of...) only if linked
+
     def facts(self, cid, lang):
         f = self.facts_map.get(cid)
         if not f:
@@ -202,11 +205,12 @@ class Build:
             items = []
             for v in vals[:4]:
                 txt = v.get(lang) or v.get("en") or v.get("v")
-                if v.get("c") and v["c"] in self.published:
+                if v.get("c") and v["c"] in self.published and v["c"] != cid:
                     items.append((txt, self.href(lang, v["c"])))
-                else:
+                elif prop in self.INFORMATIVE:
                     items.append((txt, None))
-            out.append((label, items))
+            if items:
+                out.append((label, items))
         return out
 
     def title(self, cid, lang):
@@ -237,106 +241,110 @@ class Build:
             out.append((area[name], f"/{lang}/#{area['id']}"))
         if d:
             out.append((d[name], f"/{lang}/d/{d['id']}/"))
-        if sub:
+        if sub and d:
             out.append((sub[name], f"/{lang}/d/{d['id']}/#{sub['id']}"))
         return out
 
     # --------------------------------------------------------------- pages
+    REL_GROUPS = [  # (label es, label en, relation keys)
+        ("Más general", "Broader", ("parent", "rev:subtype")),
+        ("Más específico", "Narrower", ("subtype", "rev:parent")),
+        ("Componentes", "Components", ("component",)),
+        ("Forma parte de", "Part of", ("rev:component",)),
+        ("Alternativas y conceptos afines", "Alternatives and similar", ("alternative", "confused_with")),
+        ("Antecedentes", "Predecessors", ("predecessor", "rev:successor")),
+        ("Sucesores", "Successors", ("successor", "rev:predecessor")),
+        ("Relacionados", "Related", ("related", "rev:related", "dependency", "implementation", "application",
+                                     "rev:dependency", "rev:implementation", "rev:application", "rev:prerequisite")),
+    ]
+
+    def prerequisites(self, cid, body_html, lang):
+        """Concepts the introduction relies on: linked from the lead, more fundamental (cited by more languages)."""
+        lead = body_html.split('<details class="sec"', 1)[0]
+        ids = list(dict.fromkeys(re.findall(r'href="/%s/c/([^/"]+)/"' % lang, lead)))
+        explicit = [d for t, d in self.rel.get(cid, []) if t == "prerequisite"]
+        me = self.concepts[cid]["importance"] or 0
+        cand = [i for i in explicit + ids if i in self.published and i != cid and
+                (self.concepts[i]["importance"] or 0) > me]
+        return list(dict.fromkeys(cand))[:5]
+
     def article(self, cid, lang):
         con = self.con
         a = con.execute("SELECT * FROM articles WHERE concept_id=? AND lang=?", (cid, lang)).fetchone()
         c = self.concepts[cid]
-        notes = json.loads(con.execute("SELECT notes FROM concepts WHERE id=?", (cid,)).fetchone()[0] or "{}")
-        gen = notes.get("gen", {})
-        cited_pairs = gen.get("cited", [])
-        compiled = a["status"] == "compiled"
-        prov = json.loads(a["audit"] or "{}") if compiled else {}
-        src_rows = {r["id"]: dict(r) for r in con.execute("SELECT * FROM sources WHERE concept_id=?", (cid,))}
-        # number references in order of first citation
-        order = []
-        for n in re.findall(r"\[S(\d+)\]", a["body_md"]):
-            n = int(n)
-            if n not in order:
-                order.append(n)
-        smap = {n: sid for n, sid in cited_pairs}
-        refs, cite_map = [], {}
-        for n in order:
-            sid = smap.get(n)
-            if sid in src_rows:
-                cite_map[n] = len(refs) + 1
-                refs.append(src_rows[sid])
-        consulted = [s for sid, s in src_rows.items() if s not in refs]
-        if compiled:
-            # Wikipedia-based entry: the source article is the reference; everything else is "consulted".
-            src_url = prov.get("src")
-            refs = [s for s in src_rows.values() if s["url"] == src_url][:1]
-            consulted = [s for s in src_rows.values() if s not in refs and s["role"] != "facts"]
+        prov = json.loads(a["audit"] or "{}")
         neighbours = {d for _, d in self.rel.get(cid, [])}
+        raw = a["body_md"]
         if prov.get("format") == "html":
-            raw = a["body_md"]
-            linked = set(re.findall(r'href="/%s/c/([^/"]+)/"' % lang, raw))
-            if "+mt" in (prov.get("kind") or ""):  # translated text lost its inline links: re-link by names
-                raw, extra = self.linkers[lang].link_html(raw, cid, neighbours, lambda t: self.href(lang, t), linked)
-                linked |= extra
-            # drop links to concepts that are not published
             raw = re.sub(r'<a href="/%s/c/([^/"]+)/">(.*?)</a>' % lang,
-                         lambda m: m.group(0) if m.group(1) in self.published else m.group(2), raw)
+                         lambda m: m.group(0) if m.group(1) in self.published else m.group(2), raw, flags=re.S)
             raw = self.credit_figures(raw, lang)
-            used = {x for x in linked if x in self.published}
             body_html, toc = postprocess(raw, {})
             body_html = fold_sections(body_html, lang)
         else:
-            md_linked, used = self.linkers[lang].link_markdown(a["body_md"], cid, neighbours,
-                                                              lambda t: self.href(lang, t))
-            body_html, toc = postprocess(MD.render(md_linked), cite_map)
+            md_linked, _ = self.linkers[lang].link_markdown(raw, cid, neighbours, lambda t: self.href(lang, t))
+            body_html, toc = postprocess(MD.render(md_linked), {})
+        prereqs = self.prerequisites(cid, body_html, lang)
         groups = defaultdict(list)
         for typ, other in self.rel.get(cid, []):
-            groups[typ].append(other)
-        for t in used:
-            if t not in neighbours:
-                groups["mentions"].append(t)
+            if other not in prereqs and other != cid:
+                groups[typ].append(other)
         rel_groups = []
-        for key in ["prerequisite", "parent", "rev:subtype", "subtype", "rev:parent", "component", "rev:component",
-                    "implementation", "dependency", "alternative", "confused_with", "predecessor", "successor",
-                    "application", "related", "rev:prerequisite", "rev:related", "mentions"]:
-            ids = list(dict.fromkeys(groups.get(key, [])))
+        for les, len_, keys in self.REL_GROUPS:
+            ids = list(dict.fromkeys(i for k in keys for i in groups.get(k, [])))
             if ids:
-                rel_groups.append((key, sorted(ids, key=lambda i: self.title(i, lang).lower())[:24]))
-        media = [dict(r) for r in con.execute("SELECT * FROM media WHERE concept_id=? ORDER BY role='logo', id", (cid,))]
+                rel_groups.append((les if lang == "es" else len_,
+                                   sorted(ids, key=lambda i: -(self.concepts[i]["importance"] or 0))[:12]))
+        other = "en" if lang == "es" else "es"
+        alt = self.title(cid, other)
+        src = prov.get("src")
         page = self.env.get_template("article.html").render(
-            lang=lang, cid=cid, c=c, title=self.title(cid, lang), summary=a["summary"],
-            body=body_html, toc=[t for t in toc if t[0] == 2], refs=refs, consulted=consulted,
-            uncertainties=[] if compiled else ((gen.get("uncertainties_es") if lang == "es" else gen.get("uncertainties")) or []),
-            rel_groups=rel_groups, media=media, compiled=compiled, prov=prov,
-            src_title=prov.get("src_title") or (refs[0]["title"].split(" — ")[0] if compiled and refs else None),
-            src_url=prov.get("src") or (refs[0]["url"] if compiled and refs else None),
-            hist_url=((prov.get("src") or "").split("#")[0] + "?action=history") if prov.get("src") else None,
-            facts=self.facts(cid, lang),
-            crumbs=self.crumbs(cid, lang), title_of=lambda i: self.title(i, lang), href=lambda i: self.href(lang, i),
-            other_lang="en" if lang == "es" else "es", words=a["words"], updated=datetime.fromtimestamp(
-                a["created_at"], timezone.utc).strftime("%Y-%m-%d"),
-            kind=(KIND_LABELS.get(c["kind"] or "", {}) or {}).get(lang),
-            has_math='class="math"' in body_html, has_mermaid='class="mermaid"' in body_html)
+            lang=lang, cid=cid, c=c, title=self.title(cid, lang),
+            alt_title=alt if alt and alt.lower() != self.title(cid, lang).lower() else None,
+            summary=(c["def_es"] if lang == "es" else c["def_en"]) or a["summary"],
+            body=body_html, toc=[t for t in toc if t[0] == 2], prereqs=prereqs, rel_groups=rel_groups,
+            facts=self.facts(cid, lang), crumbs=self.crumbs(cid, lang),
+            src_url=src, src_title=prov.get("src_title"), src_lang=prov.get("src_lang") or lang,
+            hist_url=(src.split("#")[0] + "?action=history") if src else None,
+            fallback_lang=bool(prov.get("fallback")),
+            title_of=lambda i: self.title(i, lang), href=lambda i: self.href(lang, i), other_lang=other,
+            has_math='class="math"' in body_html)
         self.write(OUT / lang / "c" / cid / "index.html", page, key=f"{lang}/{cid}")
 
+    @staticmethod
+    def fold(t: str) -> str:
+        import unicodedata
+        t = unicodedata.normalize("NFKD", t).encode("ascii", "ignore").decode().lower()
+        return re.sub(r"^[^a-z0-9]+", "", t)
+
     def index_data(self, lang):
-        """Compact list for the continuous A–Z view and filters (no article text)."""
+        """Compact list for the full list (continuous scroll, cascading filters) and a titles index for search."""
         name = "name_es" if lang == "es" else "name_en"
-        discs = [d for d in self.disc.values() if d["id"].startswith("d-") and d["parent_id"] != "x-retired"]
+        live = lambda d: d["parent_id"] != "x-retired"
+        areas = sorted([d for d in self.disc.values() if d["id"].startswith("a-") and live(d)], key=lambda d: d["sort"])
+        aidx = {d["id"]: i for i, d in enumerate(areas)}
+        discs = [d for d in self.disc.values() if d["id"].startswith("d-") and live(d) and d["parent_id"] in aidx]
+        discs.sort(key=lambda d: (aidx[d["parent_id"]], d[name]))
         didx = {d["id"]: i for i, d in enumerate(discs)}
-        rows = []
+        subs = [d for d in self.disc.values() if d["id"].startswith("s-") and d["parent_id"] in didx]
+        subs.sort(key=lambda d: (didx[d["parent_id"]], d[name]))
+        sidx = {d["id"]: i for i, d in enumerate(subs)}
+        rows, titles = [], []
         for cid in self.published:
             c = self.concepts[cid]
             d = (c["def_es"] if lang == "es" else c["def_en"]) or ""
-            rows.append([cid, self.title(cid, lang), didx.get(c["discipline_id"], -1), c["tier"] or 3,
+            rows.append([cid, self.title(cid, lang), sidx.get(c["subdiscipline_id"], -1),
                          d if len(d) <= 120 else d[:117].rsplit(" ", 1)[0] + "…"])
-        coll = (lambda s: re.sub(r"^[^\w]+", "", s).lower())
-        rows.sort(key=lambda r: coll(r[1]))
-        data = {"disciplines": [[d["id"], d[name], d["parent_id"]] for d in discs],
-                "areas": [[a["id"], a[name]] for a in self.disc.values() if a["id"].startswith("a-")
-                          and a["parent_id"] != "x-retired"],
+            other = self.title(cid, "en" if lang == "es" else "es")
+            titles.append([cid, self.title(cid, lang), other if other != self.title(cid, lang) else "",
+                           int(c["importance"] or 0)])
+        rows.sort(key=lambda r: self.fold(r[1]))
+        data = {"areas": [[a["id"], a[name]] for a in areas],
+                "disciplines": [[d["id"], d[name], aidx[d["parent_id"]]] for d in discs],
+                "subs": [[s_["id"], s_[name], didx[s_["parent_id"]]] for s_ in subs],
                 "items": rows}
         self.write(OUT / "data" / f"index-{lang}.json", json.dumps(data, ensure_ascii=False, separators=(",", ":")))
+        self.write(OUT / "data" / f"titles-{lang}.json", json.dumps(titles, ensure_ascii=False, separators=(",", ":")))
 
     def home(self, lang):
         name = "name_es" if lang == "es" else "name_en"
@@ -361,7 +369,8 @@ class Build:
             c = self.concepts[cid]
             if c["discipline_id"] == did:
                 by_sub[c["subdiscipline_id"]].append(cid)
-        groups = [(s, sorted(by_sub[s["id"]], key=lambda i: self.title(i, lang).lower())) for s in subs]
+        subs.sort(key=lambda x: x["sort"])
+        groups = [(s, sorted(by_sub[s["id"]], key=lambda i: self.fold(self.title(i, lang)))) for s in subs]
         page = self.env.get_template("discipline.html").render(
             lang=lang, d=d, name=name, groups=groups, area=self.disc.get(d["parent_id"]),
             title_of=lambda i: self.title(i, lang), href=lambda i: self.href(lang, i),
@@ -369,9 +378,9 @@ class Build:
             other_lang="en" if lang == "es" else "es")
         self.write(OUT / lang / "d" / did / "index.html", page, key=f"{lang}/d/{did}")
 
-    def simple(self, tpl, lang, path):
+    def simple(self, tpl, lang, path, **kw):
         page = self.env.get_template(tpl).render(lang=lang, other_lang="en" if lang == "es" else "es",
-                                                 total=len(self.published))
+                                                 total=len(self.published), **kw)
         self.write(OUT / lang / path / "index.html", page)
 
     def static(self):
@@ -388,6 +397,9 @@ class Build:
                 (dst / rel).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy(p, dst / rel)
         (OUT / "index.html").write_text(self.env.get_template("root.html").render(), encoding="utf-8")
+        for lang in LANGS:  # pages from earlier designs
+            for old in ("a-z", "me", "about"):
+                shutil.rmtree(OUT / lang / old, ignore_errors=True)
 
     def run(self):
         self.load()
@@ -400,9 +412,10 @@ class Build:
             self.home(lang)
             for did in [d for d, v in self.disc.items() if d.startswith("d-") and v["parent_id"] != "x-retired"]:
                 self.discipline(did, lang)
-            for tpl, path in (("az.html", "a-z"), ("me.html", "me"), ("about.html", "about"),
-                              ("search.html", "search")):
-                self.simple(tpl, lang, path)
+            self.simple("az.html", lang, "list")
+            self.simple("search.html", lang, "search")
+            for kind in ("favorites", "saved", "history"):
+                self.simple("me.html", lang, kind, kind=kind)
         self.hashes_path.write_text(json.dumps(self.hashes))
         print(f"wrote {self.written} files")
         self.pagefind()
