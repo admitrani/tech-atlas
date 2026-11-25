@@ -248,9 +248,35 @@ class Build:
         if area:
             out.append((area[name], f"/{lang}/#{area['id']}"))
         if d:
-            out.append((d[name], f"/{lang}/d/{d['id']}/"))
+            out.append((d[name], f"/{lang}/#{d['id']}"))
         if sub and d:
-            out.append((sub[name], f"/{lang}/d/{d['id']}/#{sub['id']}"))
+            out.append((sub[name], f"/{lang}/s/{sub['id']}/"))
+        return out
+
+    def tree(self, lang):
+        """Areas → disciplines → subdisciplines with published counts; empty groups are left out."""
+        if lang in getattr(self, "_tree", {}):
+            return self._tree[lang]
+        n_sub = defaultdict(int)
+        for cid in self.published:
+            n_sub[self.concepts[cid]["subdiscipline_id"]] += 1
+        kids = defaultdict(list)
+        for d in self.disc.values():
+            kids[d["parent_id"]].append(d)
+        for k in kids.values():
+            k.sort(key=lambda d: d["sort"])
+        out = []
+        for a in kids[None]:
+            if not a["id"].startswith("a-"):
+                continue
+            ds = []
+            for d in kids[a["id"]]:
+                subs = [(s_, n_sub[s_["id"]]) for s_ in kids[d["id"]] if n_sub[s_["id"]]]
+                if subs:
+                    ds.append((d, sum(n for _, n in subs), subs))
+            if ds:
+                out.append((a, ds))
+        self._tree = {**getattr(self, "_tree", {}), lang: out}
         return out
 
     # --------------------------------------------------------------- pages
@@ -362,35 +388,22 @@ class Build:
 
     def home(self, lang):
         name = "name_es" if lang == "es" else "name_en"
-        counts = defaultdict(int)
-        for cid in self.published:
-            counts[self.concepts[cid]["discipline_id"]] += 1
-        areas = []
-        for a in sorted([d for d in self.disc.values() if d["id"].startswith("a-") and d["parent_id"] != "x-retired"],
-                        key=lambda d: d["sort"]):
-            ds = [(d, counts[d["id"]]) for d in self.disc.values() if d["parent_id"] == a["id"]]
-            areas.append((a, sorted(ds, key=lambda x: x[0][name])))
-        page = self.env.get_template("home.html").render(lang=lang, areas=areas, name=name, total=len(self.published),
+        page = self.env.get_template("home.html").render(lang=lang, tree=self.tree(lang), name=name,
+                                                         total=len(self.published),
                                                          other_lang="en" if lang == "es" else "es")
         self.write(OUT / lang / "index.html", page)
 
-    def discipline(self, did, lang):
+    def subdiscipline(self, sid, lang, members):
         name = "name_es" if lang == "es" else "name_en"
-        d = self.disc[did]
-        subs = [s for s in self.disc.values() if s["parent_id"] == did]
-        by_sub = defaultdict(list)
-        for cid in self.published:
-            c = self.concepts[cid]
-            if c["discipline_id"] == did:
-                by_sub[c["subdiscipline_id"]].append(cid)
-        subs.sort(key=lambda x: x["sort"])
-        groups = [(s, sorted(by_sub[s["id"]], key=lambda i: self.fold(self.title(i, lang)))) for s in subs]
-        page = self.env.get_template("discipline.html").render(
-            lang=lang, d=d, name=name, groups=groups, area=self.disc.get(d["parent_id"]),
+        s_ = self.disc[sid]
+        d = self.disc[s_["parent_id"]]
+        ids = sorted(members, key=lambda i: self.fold(self.title(i, lang)))
+        page = self.env.get_template("sub.html").render(
+            lang=lang, s=s_, d=d, area=self.disc.get(d["parent_id"]), name=name, ids=ids, tree=self.tree(lang),
             title_of=lambda i: self.title(i, lang), href=lambda i: self.href(lang, i),
             defn=lambda i: (self.concepts[i]["def_es"] if lang == "es" else self.concepts[i]["def_en"]) or "",
             other_lang="en" if lang == "es" else "es")
-        self.write(OUT / lang / "d" / did / "index.html", page, key=f"{lang}/d/{did}")
+        self.write(OUT / lang / "s" / sid / "index.html", page, key=f"{lang}/s/{sid}")
 
     def simple(self, tpl, lang, path, **kw):
         page = self.env.get_template(tpl).render(lang=lang, other_lang="en" if lang == "es" else "es",
@@ -434,8 +447,13 @@ class Build:
         for lang in LANGS:
             self.index_data(lang)
             self.home(lang)
-            for did in [d for d, v in self.disc.items() if d.startswith("d-") and v["parent_id"] != "x-retired"]:
-                self.discipline(did, lang)
+            by_sub = defaultdict(list)
+            for cid in self.published:
+                by_sub[self.concepts[cid]["subdiscipline_id"]].append(cid)
+            for _, ds in self.tree(lang):
+                for _, _, subs in ds:
+                    for s_, _ in subs:
+                        self.subdiscipline(s_["id"], lang, by_sub[s_["id"]])
             self.simple("az.html", lang, "list")
             self.simple("search.html", lang, "search")
             for kind in ("favorites", "saved", "history"):
@@ -447,16 +465,17 @@ class Build:
 
     def prune(self):
         """Remove pages of concepts or disciplines that are no longer published."""
-        live_d = {d for d, v in self.disc.items() if d.startswith("d-") and v["parent_id"] != "x-retired"}
+        live_s = {s_["id"] for _, ds in self.tree("en") for _, _, subs in ds for s_, _ in subs}
         n = 0
         for lang in LANGS:
-            for sub, keep in (("c", self.published), ("d", live_d)):
+            shutil.rmtree(OUT / lang / "d", ignore_errors=True)  # discipline pages of the previous design
+            for sub, keep in (("c", self.published), ("s", live_s)):
                 base = OUT / lang / sub
                 if base.exists():
                     for p in base.iterdir():
                         if p.is_dir() and p.name not in keep:
                             shutil.rmtree(p, ignore_errors=True)
-                            self.hashes.pop(f"{lang}/{p.name}", None)
+                            self.hashes.pop(f"{lang}/{p.name}" if sub == "c" else f"{lang}/s/{p.name}", None)
                             n += 1
         print(f"pruned {n} stale pages")
 
