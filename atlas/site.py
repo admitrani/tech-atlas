@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import html
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -170,6 +171,8 @@ class Build:
         self.fig_credits = {r["file"]: dict(r) for r in con.execute("SELECT * FROM figure_credits")}
         self.facts_map = {r[0]: json.loads(r[1]) for r in con.execute(
             "SELECT id, json_extract(notes,'$.facts') FROM concepts WHERE json_extract(notes,'$.facts') IS NOT NULL")}
+        self.simple = {r[0]: r[1] for r in con.execute(
+            "SELECT id, json_extract(notes,'$.simple') FROM concepts WHERE json_extract(notes,'$.simple') IS NOT NULL")}
         self.rel = defaultdict(list)
         for r in con.execute("SELECT src,dst,type,origin FROM relations"):
             if r["src"] in self.published and r["dst"] in self.published:
@@ -307,6 +310,7 @@ class Build:
             src_url=src, src_title=prov.get("src_title"), src_lang=prov.get("src_lang") or lang,
             hist_url=(src.split("#")[0] + "?action=history") if src else None,
             fallback_lang=bool(prov.get("fallback")),
+            simple_url=("https://simple.wikipedia.org/wiki/" + self.simple[cid].replace(" ", "_")) if cid in self.simple else None,
             title_of=lambda i: self.title(i, lang), href=lambda i: self.href(lang, i), other_lang=other,
             has_math='class="math"' in body_html)
         self.write(OUT / lang / "c" / cid / "index.html", page, key=f"{lang}/{cid}")
@@ -401,13 +405,23 @@ class Build:
             for old in ("a-z", "me", "about"):
                 shutil.rmtree(OUT / lang / old, ignore_errors=True)
 
-    def run(self):
+    def run(self, workers: int = 0):
         self.load()
         print(f"publishing {len(self.published)} concepts × {len(LANGS)} languages")
         self.static()
-        for lang in LANGS:
-            for i, cid in enumerate(sorted(self.published), 1):
+        jobs = [(cid, lang) for lang in LANGS for cid in sorted(self.published)]
+        workers = workers or max(1, (os.cpu_count() or 4) - 1)
+        if workers > 1 and len(jobs) > 2000:
+            from concurrent.futures import ProcessPoolExecutor
+            chunks = [jobs[i::workers] for i in range(workers)]
+            with ProcessPoolExecutor(workers) as ex:
+                for hashes, written in ex.map(_render_chunk, [(self.full, self.preview, c) for c in chunks]):
+                    self.hashes.update(hashes)
+                    self.written += written
+        else:
+            for cid, lang in jobs:
                 self.article(cid, lang)
+        for lang in LANGS:
             self.index_data(lang)
             self.home(lang)
             for did in [d for d, v in self.disc.items() if d.startswith("d-") and v["parent_id"] != "x-retired"]:
@@ -426,6 +440,17 @@ class Build:
             subprocess.run(cmd, check=True, cwd=config.ROOT)
         except (FileNotFoundError, subprocess.CalledProcessError) as e:
             print("pagefind failed (run `npm install` first):", e, file=sys.stderr)
+
+
+def _render_chunk(args):
+    """Worker process: render a share of the article pages (each worker loads the data once)."""
+    full, preview, jobs = args
+    b = Build(full=full, preview=preview)
+    b.load()
+    before = dict(b.hashes)
+    for cid, lang in jobs:
+        b.article(cid, lang)
+    return {k: v for k, v in b.hashes.items() if before.get(k) != v}, b.written
 
 
 if __name__ == "__main__":
