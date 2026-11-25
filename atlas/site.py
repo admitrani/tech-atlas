@@ -348,7 +348,7 @@ class Build:
             c = self.concepts[cid]
             d = (c["def_es"] if lang == "es" else c["def_en"]) or ""
             rows.append([cid, self.title(cid, lang), sidx.get(c["subdiscipline_id"], -1),
-                         d if len(d) <= 120 else d[:117].rsplit(" ", 1)[0] + "…"])
+                         d if len(d) <= 300 else d[:297].rsplit(" ", 1)[0] + "…"])
             other = self.title(cid, "en" if lang == "es" else "es")
             titles.append([cid, self.title(cid, lang), other if other != self.title(cid, lang) else "",
                            int(c["importance"] or 0)])
