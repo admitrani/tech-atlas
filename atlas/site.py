@@ -293,6 +293,10 @@ class Build:
             md_linked, _ = self.linkers[lang].link_markdown(raw, cid, neighbours, lambda t: self.href(lang, t))
             body_html, toc = postprocess(MD.render(md_linked), {})
         prereqs = self.prerequisites(cid, body_html, lang)
+        summary = (c["def_es"] if lang == "es" else c["def_en"]) or a["summary"]
+        first_p = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", (re.search(r"<p>(.*?)</p>", body_html, re.S) or [None, ""])[1]))
+        if summary and first_p and re.sub(r"\W", "", summary.lower())[:60] in re.sub(r"\W", "", first_p.lower()):
+            summary = None  # the definition is the article's own first sentence: show it once, in the text
         groups = defaultdict(list)
         for typ, other in self.rel.get(cid, []):
             if other not in prereqs and other != cid:
@@ -309,7 +313,7 @@ class Build:
         page = self.env.get_template("article.html").render(
             lang=lang, cid=cid, c=c, title=self.title(cid, lang),
             alt_title=alt if alt and alt.lower() != self.title(cid, lang).lower() else None,
-            summary=(c["def_es"] if lang == "es" else c["def_en"]) or a["summary"],
+            summary=summary,
             body=body_html, toc=[t for t in toc if t[0] == 2], prereqs=prereqs, rel_groups=rel_groups,
             facts=self.facts(cid, lang), crumbs=self.crumbs(cid, lang),
             src_url=src, src_title=prov.get("src_title"), src_lang=prov.get("src_lang") or lang,
