@@ -207,6 +207,8 @@ class Build:
             return []
         out = []
         for prop, vals in f.items():
+            if prop == "P856":  # official website: shown small at the bottom, next to the source
+                continue
             label = FACT_LABELS.get(prop, {}).get(lang)
             if not label:
                 continue
@@ -220,6 +222,13 @@ class Build:
             if items:
                 out.append((label, items))
         return out
+
+    def website(self, cid):
+        for v in (self.facts_map.get(cid) or {}).get("P856", [])[:1]:
+            url = v.get("v") or v.get("en") or ""
+            if url.startswith("http"):
+                return url
+        return None
 
     def title(self, cid, lang):
         c = self.concepts[cid]
@@ -309,6 +318,13 @@ class Build:
         prov = json.loads(a["audit"] or "{}")
         neighbours = {d for _, d in self.rel.get(cid, [])}
         raw = a["body_md"]
+        # the Wikipedia page is only a redirect to another article: say where it is explained instead of a lone link
+        redirect = re.fullmatch(r'\s*<a href="/%s/c/([^/"]+)/">[^<]*</a>\s*' % lang, raw or "")
+        if redirect or (raw and len(raw) < 120 and not re.search(r"<(p|li|table|h\d)\b", raw)):
+            target = redirect.group(1) if redirect else None
+            raw = (f'<p class="see-in">{UI[lang]["explained_in"]}: <a href="{self.href(lang, target)}">'
+                   f'{self.title(target, lang)}</a></p>') if target in self.published else ""
+            prov = {**prov, "src": None}
         if prov.get("format") == "html":
             raw = re.sub(r'<a href="/%s/c/([^/"]+)/">(.*?)</a>' % lang,
                          lambda m: m.group(0) if m.group(1) in self.published else m.group(2), raw, flags=re.S)
@@ -341,7 +357,7 @@ class Build:
             alt_title=alt if alt and alt.lower() != self.title(cid, lang).lower() else None,
             summary=summary,
             body=body_html, toc=[t for t in toc if t[0] == 2], prereqs=prereqs, rel_groups=rel_groups,
-            facts=self.facts(cid, lang), crumbs=self.crumbs(cid, lang),
+            facts=self.facts(cid, lang), crumbs=self.crumbs(cid, lang), website=self.website(cid),
             src_url=src, src_title=prov.get("src_title"), src_lang=prov.get("src_lang") or lang,
             hist_url=(src.split("#")[0] + "?action=history") if src else None,
             fallback_lang=bool(prov.get("fallback")),
@@ -499,4 +515,5 @@ def _render_chunk(args):
 
 
 if __name__ == "__main__":
-    Build(full="--full" in sys.argv, preview="--preview" in sys.argv).run()
+    w = int(sys.argv[sys.argv.index("--workers") + 1]) if "--workers" in sys.argv else 0
+    Build(full="--full" in sys.argv, preview="--preview" in sys.argv).run(workers=w)
