@@ -172,6 +172,8 @@ class Build:
         self.fig_credits = {r["file"]: dict(r) for r in con.execute("SELECT * FROM figure_credits")}
         self.facts_map = {r[0]: json.loads(r[1]) for r in con.execute(
             "SELECT id, json_extract(notes,'$.facts') FROM concepts WHERE json_extract(notes,'$.facts') IS NOT NULL")}
+        self.synonym_of = {r[0]: r[1] for r in con.execute(
+            "SELECT id, json_extract(notes,'$.synonym_of') FROM concepts WHERE json_extract(notes,'$.synonym_of') IS NOT NULL")}
         self.simple_titles = {r[0]: r[1] for r in con.execute(
             "SELECT id, json_extract(notes,'$.simple') FROM concepts WHERE json_extract(notes,'$.simple') IS NOT NULL")}
         self.rel = defaultdict(list)
@@ -358,6 +360,7 @@ class Build:
             summary=summary,
             body=body_html, toc=[t for t in toc if t[0] == 2], prereqs=prereqs, rel_groups=rel_groups,
             facts=self.facts(cid, lang), crumbs=self.crumbs(cid, lang), website=self.website(cid),
+            synonym_of=self.synonym_of.get(cid) if self.synonym_of.get(cid) in self.published else None,
             src_url=src, src_title=prov.get("src_title"), src_lang=prov.get("src_lang") or lang,
             hist_url=(src.split("#")[0] + "?action=history") if src else None,
             fallback_lang=bool(prov.get("fallback")),
