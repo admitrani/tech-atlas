@@ -44,6 +44,17 @@ def convert(html: str, lang: str, link_map: dict[str, str], self_id: str, max_wo
     """Returns (article_html, figures[{file, src, w, h, caption}], words, outlinks[titles])."""
     doc = lxml.html.fromstring(html)
     body = doc.find(".//body") if doc.find(".//body") is not None else doc
+    zim = 'id="mwoffliner' in html or "_assets_" in html or not body.xpath(".//*[@data-mw-section-id]")
+    if zim and not body.xpath(".//section[@data-mw-section-id]"):
+        first = body.xpath(".//p[normalize-space()]")  # flat Kiwix page: keep the article container only
+        if first:
+            body = first[0].getparent()
+    for h in body.xpath(".//div[contains(@class,'mw-heading')]"):
+        h.drop_tag()
+    for img in body.xpath(".//img"):  # no-picture archives keep placeholders: remove them
+        src = img.get("src") or ""
+        if src.startswith("data:") or "_assets_" in src or "mwe-math-fallback" in (img.get("class") or ""):
+            img.drop_tree()
     for el in body.xpath(".//style|.//link|.//meta|.//script|.//noscript|.//sup[contains(@class,'reference')]"
                          "|.//sup[contains(@class,'mw-ref')]|.//*[@typeof='mw:Extension/references']"
                          "|.//*[@role='navigation']|.//*[@role='note']"):
@@ -53,10 +64,32 @@ def convert(html: str, lang: str, link_map: dict[str, str], self_id: str, max_wo
             el.drop_tree()
     # drop reference-type sections
     for sec in body.xpath(".//section"):
-        h = sec.find("./h2") if sec.find("./h2") is not None else sec.find("./h3")
-        if h is not None and DROP_SECTION.match(_txt(h).strip()):
+        hs = sec.xpath("./h2|./h3|./*/h2|./*/h3")
+        if hs and DROP_SECTION.match(_txt(hs[0]).strip()):
             sec.drop_tree()
-    # formulas → KaTeX delimiters
+    if not body.xpath(".//section"):  # flat layout: drop from a reference-type heading up to the next heading of the same level
+        kids = list(body)
+        drop_level = None
+        for el in kids:
+            if el.tag in ("h2", "h3"):
+                lvl = int(el.tag[1])
+                if drop_level and lvl <= drop_level:
+                    drop_level = None
+                if DROP_SECTION.match(_txt(el).strip()):
+                    drop_level = lvl
+            if drop_level:
+                el.drop_tree()
+    # formulas → KaTeX delimiters (MWoffliner: <math alttext="{\\displaystyle ...}"> inside span.mwe-math-element)
+    for span in body.xpath(".//span[contains(@class,'mwe-math-element')]"):
+        m = span.find(".//math")
+        alt = (m.get("alttext") if m is not None else "") or ""
+        tex = re.sub(r"^\{\\displaystyle\s*(.*)\}$", r"\1", alt.strip(), flags=re.S)
+        block = "block" in (span.get("class") or "") or (m is not None and m.get("display") == "block")
+        new = etree.Element("div" if block else "span")
+        new.set("class", "math")
+        new.text = (r"\[" + tex + r"\]") if block else (r"\(" + tex + r"\)")
+        new.tail = span.tail
+        span.getparent().replace(span, new)
     for m in body.xpath(".//*[@typeof='mw:Extension/math']"):
         try:
             tex = json.loads(m.get("data-mw", "{}"))["body"]["extsrc"].strip()
@@ -77,7 +110,7 @@ def convert(html: str, lang: str, link_map: dict[str, str], self_id: str, max_wo
         if not fname and img is not None:
             fname = unquote(res.rsplit(":", 1)[-1]).replace("_", " ")
         w = int(img.get("width") or 0) if img is not None else 0
-        if img is None or w < 80 or fig.tag == "figure-inline":
+        if img is None or w < 80 or fig.tag == "figure-inline" or not (img.get("src") or "").strip():
             fig.drop_tree()
             continue
         cap = fig.find(".//figcaption")
@@ -99,8 +132,10 @@ def convert(html: str, lang: str, link_map: dict[str, str], self_id: str, max_wo
     for a in body.xpath(".//a"):
         href = a.get("href") or ""
         target = None
-        if a.get("rel") == "mw:WikiLink" or href.startswith("./"):
-            t = unquote(href[2:].split("#")[0]).replace("_", " ")
+        internal = a.get("rel") == "mw:WikiLink" or href.startswith("./") or (
+            zim and href and not href.startswith(("#", "http:", "https:", "//", "mailto:")) and ":" not in href.split("/")[0])
+        if internal:
+            t = unquote((href[2:] if href.startswith("./") else href).split("#")[0]).replace("_", " ")
             outlinks.append(t)
             target = link_map.get(t) or link_map.get(t[:1].upper() + t[1:])
         if target and target != self_id and target not in used:
