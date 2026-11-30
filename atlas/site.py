@@ -1,11 +1,14 @@
 """Static site generator (Python + Jinja2) — separate from the content pipeline.
 
 Why not Astro: the corpus lives in SQLite and is streamed article by article;
-a Python generator never loads the whole corpus into memory, rebuilds only
-changed pages (content hashes), and needs no second toolchain for 40k+ pages.
-Search is Pagefind (static, chunked index loaded on demand), so no page ever
-embeds the corpus. Only articles whose EN *and* ES versions passed the gates
-are published.
+a Python generator never loads the whole corpus into memory and needs no second
+toolchain for 150k+ pages. Builds are incremental: an article page is rendered
+again only when what it is made from changed (see `inputs`), so a batch of new
+short definitions republishes in seconds, not minutes.
+Search is light and always current: titles, other names and short definitions
+from data/titles-*.json and data/index-*.json, ranked in the browser (no
+full-text index to rebuild). Only articles whose EN *and* ES versions passed
+the gates are published.
 
     python -m atlas.site build [--full]
 """
@@ -17,7 +20,6 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import sys
 from collections import defaultdict
 from datetime import datetime, timezone
@@ -59,6 +61,12 @@ def _fence(md_self, tokens, idx, options, env):
         except ClassNotFound:
             pass
     return f'<pre class="code"><code>{html.escape(code)}</code></pre>\n'
+
+
+# Unicode "tag" characters (U+E0000-E007F) are invisible. Their only legitimate use is inside flag emoji (a black flag
+# U+1F3F4 followed by tag letters, e.g. England 🏴󠁧󠁢󠁥󠁮󠁧󠁿); anywhere else they hide text from readers (found 2026-11-30: a
+# hidden message aimed at AI tools in the Wikipedia article "Interstitial webpage"). Removed from every page.
+HIDDEN_TAGS = re.compile("(?<![\U0001F3F4\U000E0000-\U000E007F])[\U000E0000-\U000E007F]+")
 
 
 def make_md():
@@ -240,6 +248,7 @@ class Build:
         return f"/{lang}/c/{cid}/"
 
     def write(self, path: Path, content: str, key: str | None = None):
+        content = HIDDEN_TAGS.sub("", content)
         h = hashlib.sha1(content.encode()).hexdigest()
         if key and not self.full and self.hashes.get(key) == h and path.exists():
             return
@@ -389,14 +398,20 @@ class Build:
         subs.sort(key=lambda d: (didx[d["parent_id"]], d[name]))
         sidx = {d["id"]: i for i, d in enumerate(subs)}
         rows, titles = [], []
+        names = defaultdict(set)
+        for r in self.con.execute("SELECT concept_id, alias FROM aliases WHERE lang=? OR kind IN ('title','label')", (lang,)):
+            names[r[0]].add(r[1])
         for cid in self.published:
             c = self.concepts[cid]
             d = (c["def_es"] if lang == "es" else c["def_en"]) or ""
             rows.append([cid, self.title(cid, lang), sidx.get(c["subdiscipline_id"], -1),
                          d if len(d) <= 300 else d[:297].rsplit(" ", 1)[0] + "…"])
             other = self.title(cid, "en" if lang == "es" else "es")
+            own = {self.title(cid, lang).lower(), (other or "").lower()}
+            seen = {a.lower(): a for a in sorted(names.get(cid, ()), reverse=True) if a.lower() not in own and len(a) <= 80}
+            alias = sorted(seen.values())[:8]
             titles.append([cid, self.title(cid, lang), other if other != self.title(cid, lang) else "",
-                           int(c["importance"] or 0)])
+                           int(c["importance"] or 0), "|".join(alias)])
         rows.sort(key=lambda r: self.fold(r[1]))
         data = {"areas": [[a["id"], a[name]] for a in areas],
                 "disciplines": [[d["id"], d[name], aidx[d["parent_id"]]] for d in discs],
@@ -447,11 +462,48 @@ class Build:
             for old in ("a-z", "me", "about"):
                 shutil.rmtree(OUT / lang / old, ignore_errors=True)
 
+    def inputs(self):
+        """What the article pages are made from, as hashes. `shared` covers what any page may show of other
+        concepts (names, importance, places in the tree, aliases used for links, relations, figures) plus the code,
+        templates and styles; `own` covers one concept: its row (with notes: short definition, facts...) and its
+        two articles. A page is rendered again only when its own hash or the shared one changed."""
+        con = self.con
+        g = hashlib.sha1(repr((self.preview, sorted(self.published))).encode())
+        here = Path(__file__)
+        for f in sorted((SITE / "templates").glob("*.html")) + [here, here.with_name("i18n.py"), here.with_name("linker.py"),
+                                                              SITE / "static" / "atlas.css", SITE / "static" / "atlas.js"]:
+            g.update(f.read_bytes())
+        for sql in ("SELECT id,title_en,title_es,importance,discipline_id,subdiscipline_id FROM concepts "
+                    "WHERE status='accepted' ORDER BY id",
+                    "SELECT * FROM disciplines ORDER BY id",
+                    "SELECT concept_id,lang,alias,kind FROM aliases ORDER BY 1,2,3,4",
+                    "SELECT src,dst,type FROM relations ORDER BY 1,2,3",
+                    "SELECT * FROM figure_credits ORDER BY file",
+                    "SELECT * FROM media ORDER BY id"):
+            for r in con.execute(sql):
+                g.update(repr(tuple(r)).encode())
+        own = {}
+        for r in con.execute("SELECT * FROM concepts WHERE status='accepted'"):
+            if r["id"] in self.published:
+                own[r["id"]] = hashlib.sha1(repr(tuple(r)).encode())
+        for r in con.execute("SELECT concept_id, lang, body_md, summary, status, audit FROM articles ORDER BY lang"):
+            h = own.get(r[0])
+            if h:
+                h.update(repr(tuple(r)).encode())
+        return g.hexdigest(), {k: h.hexdigest() for k, h in own.items()}
+
     def run(self, workers: int = 0):
         self.load()
         print(f"publishing {len(self.published)} concepts × {len(LANGS)} languages")
         self.static()
-        jobs = [(cid, lang) for lang in LANGS for cid in sorted(self.published)]
+        state_path = config.DATA / "site_inputs.json"
+        prev = {} if self.full or not state_path.exists() else json.loads(state_path.read_text())
+        shared, own = self.inputs()
+        same = prev.get("shared") == shared
+        todo = [cid for cid in sorted(self.published) if not same or prev.get("own", {}).get(cid) != own[cid]
+                or not all((OUT / lang / "c" / cid / "index.html").exists() for lang in LANGS)]
+        print(f"article pages to render: {len(todo)} concepts" + ("" if same else " (shared inputs changed: all)"))
+        jobs = [(cid, lang) for lang in LANGS for cid in todo]
         workers = workers or max(1, (os.cpu_count() or 4) - 1)
         if workers > 1 and len(jobs) > 2000:
             from concurrent.futures import ProcessPoolExecutor
@@ -478,9 +530,10 @@ class Build:
             for kind in ("favorites", "saved", "history"):
                 self.simple("me.html", lang, kind, kind=kind)
         self.prune()
+        shutil.rmtree(OUT / "pagefind", ignore_errors=True)  # full-text index of the previous design
         self.hashes_path.write_text(json.dumps(self.hashes))
+        state_path.write_text(json.dumps({"shared": shared, "own": own}))
         print(f"wrote {self.written} files")
-        self.pagefind()
 
     def prune(self):
         """Remove pages of concepts or disciplines that are no longer published."""
@@ -497,13 +550,6 @@ class Build:
                             self.hashes.pop(f"{lang}/{p.name}" if sub == "c" else f"{lang}/s/{p.name}", None)
                             n += 1
         print(f"pruned {n} stale pages")
-
-    def pagefind(self):
-        cmd = ["npx", "--no-install", "pagefind", "--site", str(OUT), "--glob", "*/c/**/*.html"]
-        try:
-            subprocess.run(cmd, check=True, cwd=config.ROOT)
-        except (FileNotFoundError, subprocess.CalledProcessError) as e:
-            print("pagefind failed (run `npm install` first):", e, file=sys.stderr)
 
 
 def _render_chunk(args):
