@@ -182,6 +182,9 @@ class Build:
             "SELECT id, json_extract(notes,'$.facts') FROM concepts WHERE json_extract(notes,'$.facts') IS NOT NULL")}
         self.synonym_of = {r[0]: r[1] for r in con.execute(
             "SELECT id, json_extract(notes,'$.synonym_of') FROM concepts WHERE json_extract(notes,'$.synonym_of') IS NOT NULL")}
+        # entries without a Wikipedia article whose short definition was written from a checked primary source
+        self.def_src = {r[0]: r[1] for r in con.execute(
+            "SELECT id, json_extract(notes,'$.def_source.url') FROM concepts WHERE json_extract(notes,'$.def_source.url') IS NOT NULL")}
         self.simple_titles = {r[0]: r[1] for r in con.execute(
             "SELECT id, json_extract(notes,'$.simple') FROM concepts WHERE json_extract(notes,'$.simple') IS NOT NULL")}
         self.rel = defaultdict(list)
@@ -370,7 +373,7 @@ class Build:
             body=body_html, toc=[t for t in toc if t[0] == 2], prereqs=prereqs, rel_groups=rel_groups,
             facts=self.facts(cid, lang), crumbs=self.crumbs(cid, lang), website=self.website(cid),
             synonym_of=self.synonym_of.get(cid) if self.synonym_of.get(cid) in self.published else None,
-            src_url=src, src_title=prov.get("src_title"), src_lang=prov.get("src_lang") or lang,
+            def_src=self.def_src.get(cid), src_url=src, src_title=prov.get("src_title"), src_lang=prov.get("src_lang") or lang,
             hist_url=(src.split("#")[0] + "?action=history") if src else None,
             fallback_lang=bool(prov.get("fallback")),
             plate=self.plate(cid),
@@ -529,11 +532,35 @@ class Build:
             self.simple("search.html", lang, "search")
             for kind in ("favorites", "saved", "history"):
                 self.simple("me.html", lang, kind, kind=kind)
+        self.merged_redirects()
         self.prune()
         shutil.rmtree(OUT / "pagefind", ignore_errors=True)  # full-text index of the previous design
         self.hashes_path.write_text(json.dumps(self.hashes))
         state_path.write_text(json.dumps({"shared": shared, "own": own}))
         print(f"wrote {self.written} files")
+
+    def merged_redirects(self):
+        """Old addresses of entries merged into another one (duplicates, 2026-11-30) keep working: a tiny page that
+        sends the reader to the entry that absorbed them (followed through chains of merges)."""
+        into = dict(self.con.execute("SELECT id, merged_into FROM concepts WHERE status='merged' AND merged_into IS NOT NULL"))
+        self.moved = {}
+        for old in into:
+            new, seen = into[old], {old}
+            while new in into and new not in seen:
+                seen.add(new)
+                new = into[new]
+            if new in self.published and old not in self.published:
+                self.moved[old] = new
+        for old, new in self.moved.items():
+            for lang in LANGS:
+                url = self.href(lang, new)
+                title = html.escape(self.title(new, lang))
+                page = (f'<!doctype html><html lang="{lang}"><head><meta charset="utf-8">'
+                        f'<meta http-equiv="refresh" content="0;url={url}"><link rel="canonical" href="{url}">'
+                        f'<meta name="robots" content="noindex"><title>{title}</title></head>'
+                        f'<body><p><a href="{url}">{title}</a></p></body></html>')
+                self.write(OUT / lang / "c" / old / "index.html", page, key=f"{lang}/{old}")
+        print(f"{len(self.moved)} merged entries redirect to the entry that absorbed them")
 
     def prune(self):
         """Remove pages of concepts or disciplines that are no longer published."""
@@ -541,7 +568,7 @@ class Build:
         n = 0
         for lang in LANGS:
             shutil.rmtree(OUT / lang / "d", ignore_errors=True)  # discipline pages of the previous design
-            for sub, keep in (("c", self.published), ("s", live_s)):
+            for sub, keep in (("c", self.published | set(getattr(self, "moved", {}))), ("s", live_s)):
                 base = OUT / lang / sub
                 if base.exists():
                     for p in base.iterdir():
