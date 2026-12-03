@@ -24,6 +24,7 @@ import sys
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import unquote
 
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from markdown_it import MarkdownIt
@@ -112,7 +113,24 @@ def postprocess(body_html: str, cite_map: dict[int, int]) -> tuple[str, list[tup
 
     body_html = re.sub(r"(?:\[S\d+\])+", cite, body_html)
     body_html = body_html.replace("<table>", '<div class="table"><table>').replace("</table>", "</table></div>")
+    body_html = re.sub(r"<img\b[^>]*>", _img_alt, body_html)
     return body_html, toc
+
+
+def _img_alt(m) -> str:
+    """Images outside figures (lists, tables, galleries) often come from Wikipedia with no alt text at all: give them
+    one from the file name ("2-3-4 tree insertion stage 1"); an explicit alt, even empty (decorative), is kept."""
+    tag = m.group(0)
+    if re.search(r"\balt=", tag):
+        return tag
+    src = re.search(r'\bsrc="([^"]*)"', tag)
+    name = unquote((src.group(1) if src else "").split("?")[0].rsplit("/", 1)[-1])
+    name = re.sub(r"^\d+px-", "", name)
+    name = re.sub(r"(\.(svg|png|jpe?g|gif|tiff?|webp))+$", "", name, flags=re.I)
+    name = name.replace("_", " ")
+    if " " not in name:
+        name = name.replace("-", " ")
+    return tag[:4] + f' alt="{html.escape(name.strip(), quote=True)}"' + tag[4:]
 
 
 def fold_sections(body_html: str, lang: str) -> str:
@@ -409,13 +427,21 @@ class Build:
             c = self.concepts[cid]
             d = (c["def_es"] if lang == "es" else c["def_en"]) or ""
             rows.append([cid, self.title(cid, lang), sidx.get(c["subdiscipline_id"], -1),
-                         d if len(d) <= 300 else d[:297].rsplit(" ", 1)[0] + "…"])
+                         d if len(d) <= 300 else d[:297].rsplit(" ", 1)[0] + "…", int(c["tier"] or 3)])
             other = self.title(cid, "en" if lang == "es" else "es")
             own = {self.title(cid, lang).lower(), (other or "").lower()}
             seen = {a.lower(): a for a in sorted(names.get(cid, ()), reverse=True) if a.lower() not in own and len(a) <= 80}
             alias = sorted(seen.values())[:8]
             titles.append([cid, self.title(cid, lang), other if other != self.title(cid, lang) else "",
                            int(c["importance"] or 0), "|".join(alias)])
+        # checked synonyms ("see" names) get their own line pointing to the entry, so both names are in the list
+        taken = {self.title(cid, lang).lower() for cid in self.published}
+        for cid, al in self.con.execute("SELECT concept_id, alias FROM aliases WHERE kind='see' AND lang=? "
+                                        "ORDER BY 1, 2", (lang,)):
+            if cid in self.published and al.lower() not in taken:
+                taken.add(al.lower())
+                c = self.concepts[cid]
+                rows.append([cid, al, sidx.get(c["subdiscipline_id"], -1), self.title(cid, lang), int(c["tier"] or 3), 1])
         rows.sort(key=lambda r: self.fold(r[1]))
         data = {"areas": [[a["id"], a[name]] for a in areas],
                 "disciplines": [[d["id"], d[name], aidx[d["parent_id"]]] for d in discs],
@@ -439,6 +465,9 @@ class Build:
         page = self.env.get_template("sub.html").render(
             lang=lang, s=s_, d=d, area=self.disc.get(d["parent_id"]), name=name, ids=ids, tree=self.tree(lang),
             title_of=lambda i: self.title(i, lang), href=lambda i: self.href(lang, i),
+            level=lambda i: int(self.concepts[i]["tier"] or 3),
+            n1=sum(int(self.concepts[i]["tier"] or 3) <= 1 for i in ids),
+            n2=sum(int(self.concepts[i]["tier"] or 3) <= 2 for i in ids),
             defn=lambda i: (self.concepts[i]["def_es"] if lang == "es" else self.concepts[i]["def_en"]) or "",
             other_lang="en" if lang == "es" else "es")
         self.write(OUT / lang / "s" / sid / "index.html", page, key=f"{lang}/s/{sid}")

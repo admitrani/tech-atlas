@@ -20,16 +20,17 @@ def run():
     for p in pages:
         html = p.read_text(encoding="utf-8")
         sizes.append(len(html))
-        for u in HREF.findall(html):
+        # code examples inside articles quote markup like href="/api": not links of the page
+        for u in HREF.findall(re.sub(r"<(pre|code)\b.*?</\1>", "", html, flags=re.S)):
             if u.startswith("/pagefind/"):
                 continue
             target = u if not u.endswith("/") else u + "index.html"
             if target not in existing:
                 broken[u] += 1
-        if "/c/" in str(p):
+        if "/c/" in str(p) and 'http-equiv="refresh"' not in html:  # merged-entry redirect pages have no h1
             if html.count("<h1") != 1:
                 issues["article without exactly one h1"] += 1
-            if re.search(r"<img(?![^>]*\balt=\"[^\"]+\")", html):
+            if re.search(r"<img(?![^>]*\balt=)", html):  # alt="" is allowed: decorative images (icons, flags)
                 issues["image without alt text"] += 1
             if not re.search(r'<html lang="(es|en)"', html):
                 issues["missing lang"] += 1
