@@ -36,6 +36,20 @@ def _txt(el) -> str:
     return "".join(el.itertext())
 
 
+CITATION = re.compile(r"\bdoi\b|ISBN|incorporates|incorpora texto|[Ll]icenciado|derived in whole|licen[cs]ed|\baccessed\b|University Press|Retrieved|\(\d{4}\w?\)\.|\bpp?\. ?\d|\bet al\.", re.I)
+
+
+def _is_reference_heading(title: str, first_para: str) -> bool:
+    """A reference-type heading. "Sources"/"Fuentes" can also be content (sources of current, of gamma rays…):
+    kept when what follows is a paragraph of prose rather than citations."""
+    title = title.strip()
+    if not DROP_SECTION.match(title):
+        return False
+    if title.lower() in ("sources", "fuentes"):
+        return not (len(first_para.split()) >= 20 and not CITATION.search(first_para))
+    return True
+
+
 def _text_words(el) -> int:
     return len(_txt(el).split())
 
@@ -50,8 +64,9 @@ def convert(html: str, lang: str, link_map: dict[str, str], self_id: str, max_wo
         # sidebar or other table (those also contain <p>, and taking them as the article loses the text)
         first = body.xpath(".//p[normalize-space()][not(ancestor::table)][not(ancestor::*[contains(@class,'sidebar') "
                            "or contains(@class,'infobox') or contains(@class,'navbox') or contains(@role,'navigation')])]")
-        if first:
-            body = first[0].getparent()
+        if first:  # the article container itself when there is one: the first paragraph can sit in a formula gallery
+            cont = first[0].xpath("ancestor::div[contains(@class,'mw-parser-output')][1]")
+            body = cont[0] if cont else first[0].getparent()
     for h in body.xpath(".//div[contains(@class,'mw-heading')]"):
         h.drop_tag()
     for img in body.xpath(".//img"):  # no-picture archives keep placeholders: remove them
@@ -68,7 +83,8 @@ def convert(html: str, lang: str, link_map: dict[str, str], self_id: str, max_wo
     # drop reference-type sections
     for sec in body.xpath(".//section"):
         hs = sec.xpath("./h2|./h3|./*/h2|./*/h3")
-        if hs and DROP_SECTION.match(_txt(hs[0]).strip()):
+        ps = sec.xpath(".//p[normalize-space()]")
+        if hs and _is_reference_heading(_txt(hs[0]), _txt(ps[0]) if ps else ""):
             sec.drop_tree()
     if not body.xpath(".//section"):  # flat layout: drop from a reference-type heading up to the next heading of the same level
         kids = list(body)
@@ -78,7 +94,10 @@ def convert(html: str, lang: str, link_map: dict[str, str], self_id: str, max_wo
                 lvl = int(el.tag[1])
                 if drop_level and lvl <= drop_level:
                     drop_level = None
-                if DROP_SECTION.match(_txt(el).strip()):
+                nxt = el.getnext()
+                while nxt is not None and nxt.tag not in ("p", "h2", "h3"):
+                    nxt = nxt.getnext()
+                if _is_reference_heading(_txt(el), _txt(nxt) if nxt is not None and nxt.tag == "p" else ""):
                     drop_level = lvl
             if drop_level:
                 el.drop_tree()

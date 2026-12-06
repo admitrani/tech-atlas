@@ -394,7 +394,7 @@ class Build:
             def_src=self.def_src.get(cid), written=(prov.get("sources") if prov.get("kind") == "written" else None),
             src_url=src, src_title=prov.get("src_title"), src_lang=prov.get("src_lang") or lang,
             hist_url=(src.split("#")[0] + "?action=history") if src and "wikipedia.org" in src else None,
-            fallback_lang=bool(prov.get("fallback")),
+            fallback_lang=bool(prov.get("fallback")), mt=prov.get("mt"),
             plate=self.plate(cid),
             simple_url=("https://simple.wikipedia.org/wiki/" + self.simple_titles[cid].replace(" ", "_")) if cid in self.simple_titles else None,
             title_of=lambda i: self.title(i, lang), href=lambda i: self.href(lang, i), other_lang=other,
