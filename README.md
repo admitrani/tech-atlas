@@ -1,6 +1,6 @@
 # Tech Atlas — Technology Knowledge Platform
 
-A data and NLP pipeline that turns millions of encyclopedia records into a curated, searchable technology catalogue in English and Spanish. The aim was to identify relevant technological concepts at scale without paying for a language-model call for every article.
+A data and NLP pipeline that turns millions of encyclopedia records into a curated, searchable technology catalogue in English and Spanish. The pipeline identifies relevant technological concepts at scale by filtering candidates before running more computationally intensive NLP models.
 
 The system combines a lightweight text classifier, a fine-tuned DeBERTa model, structured knowledge-graph features, and editorial review. Its catalogue is published as a bilingual static site with deterministic routing across Cloudflare Workers.
 
@@ -16,7 +16,7 @@ The system combines a lightweight text classifier, a fine-tuned DeBERTa model, s
 | Broken internal links in that site check | 0 |
 | Static article shards | 14 Workers |
 
-Recorded project build figures. The selected catalogue includes post-classification review and recovery of important concepts.
+The final catalogue combines model-selected records with editorial review and recovery of important concepts.
 
 ## Architecture
 
@@ -45,7 +45,7 @@ flowchart TD
 
 ## Run the example
 
-This repository contains a curated implementation of article extraction, the inexpensive candidate filter, deterministic asset routing, and the DeBERTa training loop. The CPU demonstration uses explicitly synthetic records; no Wikipedia corpus, production database, trained weights, site content, credentials or cloud account is needed.
+Run article extraction, candidate filtering and deterministic asset routing locally with a synthetic dataset. The example runs on a CPU and requires no cloud setup.
 
 Requires Python 3.10+.
 
@@ -57,16 +57,20 @@ python -m atlas_demo.demo
 python -m unittest discover -s tests -v
 ```
 
-The example prints scored candidate decisions and shard IDs. See [example output](examples/demo-output.txt). The optional [training module](atlas_demo/training.py) exposes the adapted fine-tuning routine for supplied labeled records; its dependencies are in `requirements-training.txt`. To fine-tune with your own labeled records, install the optional dependencies and call the function from Python (labels must be 0 or 1):
+The example prints each record’s title, relevance score, first-pass selection decision and deployment shard. See [example output](examples/demo-output.txt). The optional [training module](atlas_demo/training.py) exposes the adapted fine-tuning routine for supplied labeled records; its dependencies are in `requirements-training.txt`. To fine-tune with your own labeled records, install the optional dependencies and call the function from Python (labels must be 0 or 1):
 
 ```python
 # After python -m pip install -r requirements-training.txt
 from atlas_demo.training import train_deberta
-# rows = [(title, lead, label), ...]  # your own labeled data
+import json
+
+# JSON rows: [title, lead, binary_label]
+with open("labeled_records.json") as file:
+    rows = json.load(file)
 train_deberta(rows, "output/deberta")
 ```
 
-This downloads the base model and trains on the supplied data. It is not part of the lightweight demo or test suite.
+The training command downloads the base model on first use and fine-tunes it on the supplied data.
 
 ## Code map
 
@@ -78,6 +82,4 @@ This downloads the base model and trains on the supplied data. It is not part of
 
 ## Sources and attribution
 
-The original project builds on [Wikipedia](https://www.wikipedia.org/) article snapshots and [Wikidata](https://www.wikidata.org/) structured knowledge. Wikipedia text is generally available under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/), subject to the source page and attribution requirements; Wikidata structured data is generally available under [CC0](https://creativecommons.org/publicdomain/zero/1.0/). Article text, images and source-derived datasets are not redistributed here. The example text is newly authored and synthetic. The optional training module references Microsoft's [DeBERTa-v3-small](https://huggingface.co/microsoft/deberta-v3-small) model; weights are not included.
-
-The source-code excerpts and demo are part of Adam Mitrani’s portfolio. No open-source license for the project code is specified.
+Data sources: [Wikipedia](https://www.wikipedia.org/) (text generally available under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)) and [Wikidata](https://www.wikidata.org/) ([CC0](https://creativecommons.org/publicdomain/zero/1.0/) structured data). The runnable example uses independently authored synthetic text. Fine-tuning uses Microsoft’s [DeBERTa-v3-small](https://huggingface.co/microsoft/deberta-v3-small).

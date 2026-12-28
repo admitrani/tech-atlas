@@ -25,9 +25,10 @@ def main():
     cleaned = [(cid, title, lead_of(f'<table><tr><td>Metadata</td></tr></table><p>{lead}</p>'))
                for cid, title, lead in docs]
     predict, threshold = train_filter(train, [(t, l) for _, t, l in cleaned])
-    print("id        score  candidate  shard")
-    for cid, _, score, candidate, _ in route_candidates(cleaned, predict, threshold):
-        print(f"{cid}  {score:.6f}  {str(candidate):9}  {shard_of(cid)}")
+    print(f"First-pass relevance threshold: {threshold:.6f}")
+    print(f"{'Title':24} {'Score':>9}  {'Candidate':>9}  Shard")
+    for cid, title, score, candidate, _ in route_candidates(cleaned, predict, threshold):
+        print(f"{title:24} {score:9.6f}  {str(candidate):>9}  {shard_of(cid):>5}")
 
 if __name__ == "__main__":
     main()
