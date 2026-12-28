@@ -27,7 +27,7 @@ def main():
     predict, threshold = train_filter(train, [(t, l) for _, t, l in cleaned])
     print("id        score  candidate  shard")
     for cid, _, score, candidate, _ in route_candidates(cleaned, predict, threshold):
-        print(f"{cid}  {score:.3f}  {str(candidate):9}  {shard_of(cid)}")
+        print(f"{cid}  {score:.6f}  {str(candidate):9}  {shard_of(cid)}")
 
 if __name__ == "__main__":
     main()

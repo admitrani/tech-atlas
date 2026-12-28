@@ -12,6 +12,10 @@ class TestPortfolio(unittest.TestCase):
         self.assertEqual(lead_of(html), TECH)
         self.assertEqual(heads_of("<h2>Design</h2><h2>References</h2><h3>Design</h3>"), "Design")
 
+    def test_heading_edit_controls(self):
+        self.assertEqual(heads_of("<h2>References<span>[edit]</span></h2><h3>Design<span class='mw-editsection'>[edit]</span></h3>"), "Design")
+        self.assertEqual(lead_of(""), "")
+
     def test_filter(self):
         train = [("sensor control", TECH, "si"), ("software control", TECH, "menor"),
                  ("village festival", OTHER, "no"), ("local history", OTHER, "no")]
