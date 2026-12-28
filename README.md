@@ -18,6 +18,18 @@ The system combines a lightweight text classifier, a fine-tuned DeBERTa model, s
 
 The final catalogue combines model-selected records with editorial review and recovery of important concepts.
 
+## Product preview
+
+The catalogue organizes over 100,000 concepts by area, discipline and topic, with an English/Spanish language switch and search.
+
+![Tech Atlas homepage with catalogue of technology disciplines and concept counts](docs/screenshots/catalogue-home.png)
+
+Within each topic, readers can browse essential concepts, an extended selection, or the complete list.
+
+![Natural language and generative AI topic with the Essentials filter selected](docs/screenshots/nlp-essentials.png)
+
+Screenshots from the rendered project. [Screenshot source credits](docs/screenshots/attribution.md).
+
 ## Architecture
 
 ```mermaid
